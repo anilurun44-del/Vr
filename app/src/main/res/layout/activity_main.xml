@@ -46,6 +46,13 @@
             android:text="Notlar" />
 
         <Button
+            android:id="@+id/btnPc"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textAllCaps="false"
+            android:text="PC" />
+
+        <Button
             android:id="@+id/btnHand"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -58,5 +65,12 @@
             android:layout_height="wrap_content"
             android:textAllCaps="false"
             android:text="Merkezle" />
+
+        <Button
+            android:id="@+id/btnSettings"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textAllCaps="false"
+            android:text="Ayarlar" />
     </LinearLayout>
 </FrameLayout>
