@@ -29,6 +29,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -47,6 +48,7 @@ import kotlin.math.abs
 import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sqrt
 
 class MainActivity : AppCompatActivity(), SensorEventListener {
@@ -59,7 +61,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private val cursorBg = GradientDrawable()
     private val executor = Executors.newSingleThreadExecutor()
 
-    // Dünya (sınırsız çevre)
+    // Dünya
     private var worldReady = false
     private var screenW = 0
     private var screenH = 0
@@ -90,6 +92,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var lastSeen = 0L
     private var downTime = 0L
 
+    // Ayarlar
+    private var handSensitivity = 1.0f
+    private var pinchThreshold = 0.30f
+    private var smoothAlpha = 0.55f
+    private var deadZone = 4f
+
+    // Klavye
+    private var keyboardVisible = false
+    private var activeEdit: EditText? = null
+    private var kbRoot: View? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -107,7 +120,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         dock.background = rounded(Color.parseColor("#B3101114"), 24)
 
-        // İmleç (en üstte)
+        // İmleç
         cursorBg.shape = GradientDrawable.OVAL
         cursorBg.setColor(Color.parseColor("#33FFFFFF"))
         cursorBg.setStroke(dp(3), Color.WHITE)
@@ -125,6 +138,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         findViewById<View>(R.id.btnNotes).setOnClickListener {
             openWindow("Notlar", "notes", null)
         }
+        findViewById<View>(R.id.btnPc).setOnClickListener {
+            openWindow("PC", "web", "https://www.xbox.com/play")
+        }
         val btnHand = findViewById<Button>(R.id.btnHand)
         btnHand.setOnClickListener {
             handEnabled = !handEnabled
@@ -134,8 +150,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             refYaw = Float.NaN
             sx = Float.NaN
         }
+        findViewById<View>(R.id.btnSettings).setOnClickListener {
+            openSettings()
+        }
 
-        // Dünyayı ekran boyutu belli olunca kur
         cam.post {
             screenW = cam.width
             screenH = cam.height
@@ -164,6 +182,166 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             setColor(color)
             cornerRadius = dp(radiusDp).toFloat()
         }
+    }
+
+    // ---------------- AYARLAR ----------------
+
+    private fun openSettings() {
+        if (!worldReady) return
+        val w = minOf(dp(420), (screenW * 0.55f).toInt())
+        val h = (screenH * 0.55f).toInt()
+
+        val root = FrameLayout(this)
+        root.background = rounded(Color.parseColor("#E61E1F24"), 14)
+        root.elevation = dp(8).toFloat()
+
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.setPadding(dp(16), dp(16), dp(16), dp(16))
+
+        val title = TextView(this)
+        title.text = "Ayarlar"
+        title.setTextColor(Color.WHITE)
+        title.textSize = 18f
+        col.addView(title, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(36)))
+
+        fun addSlider(label: String, minV: Float, maxV: Float, cur: Float, onChange: (Float) -> Unit) {
+            val tv = TextView(this)
+            tv.text = "$label: ${"%.2f".format(cur)}"
+            tv.setTextColor(Color.WHITE)
+            tv.textSize = 13f
+            col.addView(tv, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(24)))
+
+            val sb = SeekBar(this)
+            sb.max = 100
+            sb.progress = ((cur - minV) / (maxV - minV) * 100).toInt().coerceIn(0, 100)
+            sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    val v = minV + (maxV - minV) * progress / 100f
+                    tv.text = "$label: ${"%.2f".format(v)}"
+                    onChange(v)
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            })
+            col.addView(sb, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40)))
+        }
+
+        addSlider("İmleç hassasiyeti", 0.3f, 2.0f, handSensitivity) { handSensitivity = it }
+        addSlider("Pinch eşiği", 0.20f, 0.50f, pinchThreshold) { pinchThreshold = it }
+        addSlider("Yumuşatma", 0.10f, 0.95f, smoothAlpha) { smoothAlpha = it }
+        addSlider("Ölü bölge (dp)", 0f, 20f, deadZone) { deadZone = it }
+
+        val close = Button(this)
+        close.text = "Kapat"
+        close.isAllCaps = false
+        close.setOnClickListener { layer.removeView(root) }
+        col.addView(close, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(48)))
+
+        root.addView(col, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        layer.addView(root, FrameLayout.LayoutParams(w, h))
+        root.x = screenW / 2f - layer.translationX - w / 2f
+        root.y = screenH / 2f - layer.translationY - h / 2f
+        root.bringToFront()
+    }
+
+    // ---------------- SANAL KLAVYE ----------------
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showKeyboard(target: EditText) {
+        if (keyboardVisible) return
+        activeEdit = target
+        keyboardVisible = true
+
+        val kb = FrameLayout(this)
+        kb.background = rounded(Color.parseColor("#F0181A20"), 14)
+        kb.elevation = dp(12).toFloat()
+
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.setPadding(dp(6), dp(6), dp(6), dp(6))
+
+        val rows = listOf(
+            "qwertyuiop".toList(),
+            "asdfghjkl".toList(),
+            "zxcvbnm".toList()
+        )
+
+        fun makeKey(label: String, action: () -> Unit): Button {
+            val b = Button(this)
+            b.text = label
+            b.isAllCaps = false
+            b.textSize = 16f
+            b.setPadding(0, 0, 0, 0)
+            b.setOnClickListener { action() }
+            return b
+        }
+
+        for (row in rows) {
+            val ll = LinearLayout(this)
+            ll.orientation = LinearLayout.HORIZONTAL
+            ll.gravity = Gravity.CENTER
+            for (ch in row) {
+                ll.addView(makeKey(ch.toString()) {
+                    activeEdit?.let {
+                        val p = it.selectionStart.coerceAtLeast(0)
+                        it.text.insert(p, ch.toString())
+                    }
+                }, LinearLayout.LayoutParams(dp(36), dp(44)))
+            }
+            col.addView(ll, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44)))
+        }
+
+        val bottom = LinearLayout(this)
+        bottom.orientation = LinearLayout.HORIZONTAL
+        bottom.gravity = Gravity.CENTER
+
+        bottom.addView(makeKey("Boşluk") {
+            activeEdit?.let {
+                val p = it.selectionStart.coerceAtLeast(0)
+                it.text.insert(p, " ")
+            }
+        }, LinearLayout.LayoutParams(dp(180), dp(44)))
+
+        bottom.addView(makeKey("⌫") {
+            activeEdit?.let {
+                val p = it.selectionStart
+                if (p > 0) it.text.delete(p - 1, p)
+            }
+        }, LinearLayout.LayoutParams(dp(60), dp(44)))
+
+        bottom.addView(makeKey("Kapat") {
+            hideKeyboard()
+        }, LinearLayout.LayoutParams(dp(60), dp(44)))
+
+        col.addView(bottom, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(44)))
+
+        kb.addView(col, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        val parent = layer.parent as FrameLayout
+        val kbH = dp(220)
+        val lp = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, kbH,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+        parent.addView(kb, lp)
+        kb.bringToFront()
+        kbRoot = kb
+    }
+
+    private fun hideKeyboard() {
+        keyboardVisible = false
+        activeEdit = null
+        kbRoot?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        kbRoot = null
     }
 
     // ---------------- PENCERELER ----------------
@@ -219,6 +397,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             web.settings.javaScriptEnabled = true
             web.settings.domStorageEnabled = true
             web.settings.mediaPlaybackRequiresUserGesture = false
+            web.settings.useWideViewPort = true
+            web.settings.loadWithOverviewMode = true
+
+            if (title == "PC") {
+                web.settings.userAgentString =
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0"
+            }
+
             web.webViewClient = WebViewClient()
             web.webChromeClient = WebChromeClient()
             web.loadUrl(url ?: "https://www.google.com")
@@ -231,6 +418,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             et.gravity = Gravity.TOP or Gravity.START
             et.setBackgroundColor(Color.TRANSPARENT)
             et.setPadding(dp(12), dp(8), dp(12), dp(8))
+            et.isFocusable = true
+            et.isFocusableInTouchMode = true
+            et.setOnClickListener {
+                showKeyboard(et)
+            }
             content = et
         }
         col.addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -246,17 +438,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         root.addView(handle, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.BOTTOM or Gravity.END))
 
         layer.addView(root, FrameLayout.LayoutParams(w, h))
-        // Şu an baktığın yerin ortasına koy
         root.x = screenW / 2f - layer.translationX - w / 2f + off
         root.y = screenH * 0.1f - layer.translationY + off
 
-        // KAPAT
         closeBtn.setOnClickListener {
             layer.removeView(root)
             (content as? WebView)?.destroy()
         }
 
-        // KÜÇÜLT (alttaki çubuğa iner, düğmesine basınca geri gelir)
         minBtn.setOnClickListener {
             root.visibility = View.GONE
             val tb = Button(this)
@@ -270,7 +459,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             dock.addView(tb)
         }
 
-        // BÜYÜT / ESKİ BOYUTA DÖN
         var maximized = false
         var ox = 0f
         var oy = 0f
@@ -302,7 +490,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             root.bringToFront()
         }
 
-        // Üst çubuktan tutup taşı
         var lx = 0f
         var ly = 0f
         bar.setOnTouchListener { _, e ->
@@ -326,7 +513,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             true
         }
 
-        // Sağ alttan boyutlandır
         var rx = 0f
         var ry = 0f
         handle.setOnTouchListener { _, e ->
@@ -393,7 +579,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             sx += (tx - sx) * 0.25f
             sy += (ty - sy) * 0.25f
         }
-        // Pencereyi tutuyorsan başını çevirince seninle birlikte gelsin
         val mx = sx - layer.translationX
         val my = sy - layer.translationY
         draggingRoot?.let {
@@ -414,8 +599,41 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     .build()
                 val opts = HandLandmarker.HandLandmarkerOptions.builder()
                     .setBaseOptions(base)
-                    .setRunningMode(RunningMode.IMAGE)
+                    .setRunningMode(RunningMode.LIVE_STREAM)
                     .setNumHands(1)
+                    .setResultListener { result, _ ->
+                        val hands = result.landmarks()
+                        if (hands.isNotEmpty()) {
+                            val h = hands[0]
+                            val vw = cam.width.toFloat()
+                            val vh = cam.height.toFloat()
+                            if (vw > 0f && vh > 0f) {
+                                val px = h[8].x() * vw
+                                val py = h[8].y() * vh
+
+                                fun dist(a: Int, b: Int): Float {
+                                    val ddx = h[a].x() - h[b].x()
+                                    val ddy = h[a].y() - h[b].y()
+                                    return sqrt(ddx * ddx + ddy * ddy)
+                                }
+                                val ref = max(dist(5, 17), 0.01f)
+                                val ratio = dist(4, 8) / ref
+                                val thr = pinchThreshold
+                                pinchState = if (pinchState) ratio < thr + 0.12f else ratio < thr
+
+                                runOnUiThread {
+                                    handUpdate(true, px, py, pinchState)
+                                }
+                                return@setResultListener
+                            }
+                        }
+                        runOnUiThread {
+                            handUpdate(false, 0f, 0f, false)
+                        }
+                    }
+                    .setErrorListener { _ ->
+                        // sessizce yut
+                    }
                     .build()
                 landmarker = HandLandmarker.createFromOptions(this, opts)
             } catch (t: Throwable) {
@@ -440,25 +658,37 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun handUpdate(present: Boolean, x: Float, y: Float, pinch: Boolean) {
         val now = SystemClock.uptimeMillis()
         if (!present || !handEnabled) {
-            if (now - lastSeen > 400 || !handEnabled) {
+            if (now - lastSeen > 500 || !handEnabled) {
                 cursor.visibility = View.GONE
                 cursorShown = false
                 if (pinching) {
                     sendTouch(MotionEvent.ACTION_UP, lastPx, lastPy)
                     pinching = false
                 }
+                pinchState = false
             }
             return
         }
         lastSeen = now
+
+        val centerX = screenW / 2f
+        val centerY = screenH / 2f
+        val targetX = centerX + (x - centerX) * handSensitivity
+        val targetY = centerY + (y - centerY) * handSensitivity
+
         if (!cursorShown) {
-            cx = x
-            cy = y
+            cx = targetX
+            cy = targetY
             cursorShown = true
             cursor.visibility = View.VISIBLE
         } else {
-            cx += (x - cx) * 0.6f
-            cy += (y - cy) * 0.6f
+            val dx = targetX - cx
+            val dy = targetY - cy
+            val dz = dp(deadZone.toInt()).toFloat()
+            if (dx * dx + dy * dy > dz * dz) {
+                cx += dx * smoothAlpha
+                cy += dy * smoothAlpha
+            }
         }
         cursor.x = cx - dp(14)
         cursor.y = cy - dp(14)
@@ -495,59 +725,34 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         future.addListener({
             val provider = future.get()
             val analysis = ImageAnalysis.Builder()
-                .setTargetResolution(Size(640, 480))
+                .setTargetResolution(Size(320, 240))
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                .setOutputImageRotationEnabled(true)
                 .build()
 
+            var frameCount = 0
             analysis.setAnalyzer(executor) { proxy ->
                 val bmp = proxy.toBitmap()
-                val m = Matrix().apply { postRotate(proxy.imageInfo.rotationDegrees.toFloat()) }
-                val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                val rotation = proxy.imageInfo.rotationDegrees
                 proxy.close()
 
-                var present = false
-                var px = 0f
-                var py = 0f
-                var pinch = false
-
-                val vw = cam.width.toFloat()
-                val vh = cam.height.toFloat()
-                if (handEnabled && vw > 0f && vh > 0f) {
-                    val lm = getLandmarker()
-                    if (lm != null) {
-                        try {
-                            val res = lm.detect(BitmapImageBuilder(rotated).build())
-                            val hands = res.landmarks()
-                            if (hands.isNotEmpty()) {
-                                val h = hands[0]
-                                val bw = rotated.width.toFloat()
-                                val bh = rotated.height.toFloat()
-                                val scale = max(vw / bw, vh / bh)
-                                px = h[8].x() * bw * scale - (bw * scale - vw) / 2f
-                                py = h[8].y() * bh * scale - (bh * scale - vh) / 2f
-
-                                fun dist(a: Int, b: Int): Float {
-                                    val ddx = (h[a].x() - h[b].x()) * bw
-                                    val ddy = (h[a].y() - h[b].y()) * bh
-                                    return sqrt(ddx * ddx + ddy * ddy)
-                                }
-                                val ratio = dist(4, 8) / max(dist(0, 9), 1f)
-                                pinchState = if (pinchState) ratio < 0.45f else ratio < 0.28f
-                                pinch = pinchState
-                                present = true
-                            } else {
-                                pinchState = false
-                            }
-                        } catch (t: Throwable) {
-                            // bu kareyi atla
-                        }
-                    }
+                frameCount++
+                runOnUiThread {
+                    cam.setImageBitmap(bmp)
                 }
 
-                runOnUiThread {
-                    cam.setImageBitmap(rotated)
-                    handUpdate(present, px, py, pinch)
+                if (frameCount % 2 == 0 && handEnabled) {
+                    val lm = getLandmarker() ?: return@setAnalyzer
+                    try {
+                        val matrix = Matrix()
+                        if (rotation != 0) matrix.postRotate(rotation.toFloat())
+                        val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+                        val mpImage = BitmapImageBuilder(rotated).build()
+                        lm.detectAsync(mpImage, SystemClock.uptimeMillis())
+                    } catch (t: Throwable) {
+                        // atla
+                    }
                 }
             }
 
