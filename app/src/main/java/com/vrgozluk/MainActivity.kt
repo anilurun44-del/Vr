@@ -3,6 +3,7 @@ package com.vrgozluk
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -21,6 +22,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -42,6 +44,8 @@ import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.concurrent.Executors
 import kotlin.math.PI
 import kotlin.math.abs
@@ -103,6 +107,26 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var activeEdit: EditText? = null
     private var kbRoot: View? = null
 
+    // Kayıtlı pencereler
+    private data class SavedWin(
+        var title: String,
+        var kind: String,
+        var url: String?,
+        var x: Float,
+        var y: Float,
+        var w: Int,
+        var h: Int,
+        var minimized: Boolean
+    )
+    private val savedWins = mutableListOf<SavedWin>()
+    private var prefs: SharedPreferences? = null
+    private val openWebViews = mutableListOf<WebView>()
+
+    companion object {
+        const val MAX_WINDOWS = 5
+        const val PREFS_NAME = "vrgozluk_prefs"
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -112,6 +136,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                 or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                 or View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
+
+        prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        loadSettings()
 
         cam = findViewById(R.id.cam)
         layer = findViewById(R.id.layer)
@@ -142,9 +169,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             openWindow("PC", "web", "https://www.xbox.com/play")
         }
         val btnHand = findViewById<Button>(R.id.btnHand)
+        btnHand.text = if (handEnabled) "El: Açık" else "El: Kapalı"
         btnHand.setOnClickListener {
             handEnabled = !handEnabled
             btnHand.text = if (handEnabled) "El: Açık" else "El: Kapalı"
+            saveSettings()
         }
         findViewById<View>(R.id.btnCenter).setOnClickListener {
             refYaw = Float.NaN
@@ -164,6 +193,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             layer.translationX = screenW / 2f - worldW / 2f
             layer.translationY = screenH / 2f - worldH / 2f
             worldReady = true
+            restoreWindows()
         }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
@@ -181,6 +211,93 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         return GradientDrawable().apply {
             setColor(color)
             cornerRadius = dp(radiusDp).toFloat()
+        }
+    }
+
+    // ---------------- KALICILIK ----------------
+
+    private fun loadSettings() {
+        val p = prefs ?: return
+        handSensitivity = p.getFloat("sens", 1.0f)
+        pinchThreshold = p.getFloat("pinch", 0.30f)
+        smoothAlpha = p.getFloat("smooth", 0.55f)
+        deadZone = p.getFloat("dead", 4f)
+        handEnabled = p.getBoolean("hand", true)
+    }
+
+    private fun saveSettings() {
+        val p = prefs ?: return
+        p.edit()
+            .putFloat("sens", handSensitivity)
+            .putFloat("pinch", pinchThreshold)
+            .putFloat("smooth", smoothAlpha)
+            .putFloat("dead", deadZone)
+            .putBoolean("hand", handEnabled)
+            .apply()
+    }
+
+    private fun saveWindows() {
+        val p = prefs ?: return
+        val arr = JSONArray()
+        for (w in savedWins) {
+            val o = JSONObject()
+            o.put("title", w.title)
+            o.put("kind", w.kind)
+            o.put("url", w.url ?: "")
+            o.put("x", w.x.toDouble())
+            o.put("y", w.y.toDouble())
+            o.put("w", w.w)
+            o.put("h", w.h)
+            o.put("min", w.minimized)
+            arr.put(o)
+        }
+        p.edit().putString("windows", arr.toString()).apply()
+    }
+
+    private fun loadWindows(): List<SavedWin> {
+        val p = prefs ?: return emptyList()
+        val s = p.getString("windows", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(s)
+            val list = mutableListOf<SavedWin>()
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(SavedWin(
+                    title = o.getString("title"),
+                    kind = o.getString("kind"),
+                    url = o.optString("url").takeIf { it.isNotEmpty() },
+                    x = o.getDouble("x").toFloat(),
+                    y = o.getDouble("y").toFloat(),
+                    w = o.getInt("w"),
+                    h = o.getInt("h"),
+                    minimized = o.optBoolean("min", false)
+                ))
+            }
+            list
+        } catch (t: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun restoreWindows() {
+        savedWins.clear()
+        val list = loadWindows()
+        for (sw in list) {
+            if (sw.minimized) {
+                // Küçültülmüş pencereyi dock'a buton olarak geri koy
+                val tb = Button(this)
+                tb.text = sw.title
+                tb.isAllCaps = false
+                val captured = sw.copy()
+                tb.setOnClickListener {
+                    openWindow(captured.title, captured.kind, captured.url, captured)
+                    dock.removeView(tb)
+                }
+                dock.addView(tb)
+                savedWins.add(sw)
+            } else {
+                openWindow(sw.title, sw.kind, sw.url, sw)
+            }
         }
     }
 
@@ -224,7 +341,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     onChange(v)
                 }
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    saveSettings()
+                }
             })
             col.addView(sb, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(40)))
@@ -347,10 +466,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     // ---------------- PENCERELER ----------------
 
     @SuppressLint("ClickableViewAccessibility", "SetJavaScriptEnabled")
-    private fun openWindow(title: String, kind: String, url: String?) {
+    private fun openWindow(title: String, kind: String, url: String?, restore: SavedWin? = null) {
         if (!worldReady) return
-        val w = minOf(dp(380), (screenW * 0.5f).toInt())
-        val h = (screenH * 0.6f).toInt()
+
+        // Limit: en fazla MAX_WINDOWS açık pencere
+        if (restore == null && savedWins.size >= MAX_WINDOWS) {
+            // En eski pencereyi kapat
+            val oldest = savedWins.removeAt(0)
+            closeOldest(oldest)
+        }
+
+        val w = restore?.w ?: minOf(dp(380), (screenW * 0.5f).toInt())
+        val h = restore?.h ?: (screenH * 0.6f).toInt()
         val off = (count % 5) * dp(26)
         count++
 
@@ -392,6 +519,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         col.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)))
 
         val content: View
+        var webView: WebView? = null
         if (kind == "web") {
             val web = WebView(this)
             web.settings.javaScriptEnabled = true
@@ -399,6 +527,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             web.settings.mediaPlaybackRequiresUserGesture = false
             web.settings.useWideViewPort = true
             web.settings.loadWithOverviewMode = true
+            web.settings.databaseEnabled = true
 
             if (title == "PC") {
                 web.settings.userAgentString =
@@ -406,10 +535,23 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0"
             }
 
-            web.webViewClient = WebViewClient()
+            // Cookie kalıcılığı
+            CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                setAcceptThirdPartyCookies(web, true)
+            }
+
+            web.webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    CookieManager.getInstance().flush()
+                }
+            }
             web.webChromeClient = WebChromeClient()
             web.loadUrl(url ?: "https://www.google.com")
             content = web
+            webView = web
+            openWebViews.add(web)
         } else {
             val et = EditText(this)
             et.setTextColor(Color.WHITE)
@@ -420,9 +562,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             et.setPadding(dp(12), dp(8), dp(12), dp(8))
             et.isFocusable = true
             et.isFocusableInTouchMode = true
-            et.setOnClickListener {
-                showKeyboard(et)
-            }
+            et.setOnClickListener { showKeyboard(et) }
             content = et
         }
         col.addView(content, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -438,22 +578,43 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         root.addView(handle, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.BOTTOM or Gravity.END))
 
         layer.addView(root, FrameLayout.LayoutParams(w, h))
-        root.x = screenW / 2f - layer.translationX - w / 2f + off
-        root.y = screenH * 0.1f - layer.translationY + off
+        if (restore != null) {
+            root.x = restore.x
+            root.y = restore.y
+        } else {
+            root.x = screenW / 2f - layer.translationX - w / 2f + off
+            root.y = screenH * 0.1f - layer.translationY + off
+        }
+
+        val sw = restore ?: SavedWin(title, kind, url, root.x, root.y, w, h, false)
+        savedWins.add(sw)
+        if (restore == null) saveWindows()
 
         closeBtn.setOnClickListener {
             layer.removeView(root)
-            (content as? WebView)?.destroy()
+            webView?.let {
+                openWebViews.remove(it)
+                CookieManager.getInstance().flush()
+                it.destroy()
+            }
+            savedWins.remove(sw)
+            saveWindows()
         }
 
         minBtn.setOnClickListener {
             root.visibility = View.GONE
+            sw.minimized = true
+            sw.x = root.x
+            sw.y = root.y
+            saveWindows()
             val tb = Button(this)
             tb.text = title
             tb.isAllCaps = false
             tb.setOnClickListener {
                 root.visibility = View.VISIBLE
                 root.bringToFront()
+                sw.minimized = false
+                saveWindows()
                 dock.removeView(tb)
             }
             dock.addView(tb)
@@ -508,6 +669,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     draggingRoot = null
+                    sw.x = root.x
+                    sw.y = root.y
+                    saveWindows()
                 }
             }
             true
@@ -529,9 +693,30 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     root.layoutParams = lp
                     rx = e.rawX
                     ry = e.rawY
+                    sw.w = lp.width
+                    sw.h = lp.height
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    saveWindows()
                 }
             }
             true
+        }
+    }
+
+    private fun closeOldest(sw: SavedWin) {
+        // En eski pencereyi layer'dan bul ve kaldır
+        for (i in 0 until layer.childCount) {
+            val child = layer.getChildAt(i)
+            // Not: child'ın hangi savedWin'e ait olduğunu takip etmek için basit yaklaşım
+            // İlk child'ı kaldır
+            layer.removeView(child)
+            break
+        }
+        // WebView'ları temizle
+        if (openWebViews.isNotEmpty()) {
+            val wv = openWebViews.removeAt(0)
+            wv.destroy()
         }
     }
 
@@ -542,11 +727,29 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val s = sm.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
             ?: sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
         if (s != null) sm.registerListener(this, s, SensorManager.SENSOR_DELAY_GAME)
+        // WebView'ları resume et
+        for (wv in openWebViews) wv.onResume()
     }
 
     override fun onPause() {
         super.onPause()
         sm.unregisterListener(this)
+        // WebView'ları pause et
+        for (wv in openWebViews) wv.onPause()
+        // Kaydet
+        saveSettings()
+        saveWindows()
+        CookieManager.getInstance().flush()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        saveWindows()
+        CookieManager.getInstance().flush()
+        for (wv in openWebViews) {
+            wv.destroy()
+        }
+        openWebViews.clear()
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -631,9 +834,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             handUpdate(false, 0f, 0f, false)
                         }
                     }
-                    .setErrorListener { _ ->
-                        // sessizce yut
-                    }
+                    .setErrorListener { _ -> }
                     .build()
                 landmarker = HandLandmarker.createFromOptions(this, opts)
             } catch (t: Throwable) {
@@ -751,7 +952,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         val mpImage = BitmapImageBuilder(rotated).build()
                         lm.detectAsync(mpImage, SystemClock.uptimeMillis())
                     } catch (t: Throwable) {
-                        // atla
                     }
                 }
             }
