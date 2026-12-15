@@ -13,6 +13,10 @@ jobs:
           java-version: 17
       - name: Android lisanslari
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+      - name: El takibi modeli
+        run: |
+          mkdir -p app/src/main/assets
+          curl -L -o app/src/main/assets/hand_landmarker.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.7
